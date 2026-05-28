@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""ollapipe — chain prompts through multiple Ollama models sequentially.
+
+A pipeline is a JSON file (YAML also works if PyYAML is installed) listing
+steps; each step picks a model and renders a prompt template. The previous
+step's output is available as `{{prev}}`; the very first input is `{{input}}`.
+
+Example pipeline (pipe.json):
+
+  {"steps": [
+    {"name": "extract", "model": "qwen3:30b",
+     "prompt": "Extrae los hechos clave de: {{input}}"},
+    {"name": "summarize", "model": "llama3.3:70b",
+     "prompt": "Resume estos hechos en 3 frases: {{prev}}"}
+  ]}
+
+Run:  ollapipe run pipe.json --input "$(cat article.txt)"
+
+Single file, Python stdlib + urllib for Ollama. YAML support is optional.
+"""
+from __future__ import annotations
+import argparse, json, os, re, sys, time, urllib.request
+from pathlib import Path
+
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+
+
+def load_pipeline(path: str) -> dict:
+    raw = Path(path).read_text()
+    if path.endswith((".yml", ".yaml")):
+        try:
+            import yaml          # type: ignore
+            return yaml.safe_load(raw)
+        except ImportError:
+            print("YAML pipeline requires PyYAML — convert to JSON or `pip install pyyaml`",
+                  file=sys.stderr); sys.exit(2)
+    return json.loads(raw)
+
+
+def render(tpl: str, ctx: dict) -> str:
+    return re.sub(r"\{\{\s*(\w+)\s*\}\}", lambda m: str(ctx.get(m.group(1), "")), tpl)
+
+
+def ollama_generate(model: str, prompt: str, think: bool | None = False,
+                    options: dict | None = None, timeout: int = 600) -> str:
+    body = {"model": model, "prompt": prompt, "stream": False}
+    if think is not None: body["think"] = think
+    if options: body["options"] = options
+    req = urllib.request.Request(
+        OLLAMA + "/api/generate",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read())
+    return data.get("response", "")
+
+
+def strip_think(text: str) -> str:
+    return re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", text, flags=re.DOTALL).strip()
+
+
+# ── commands ──────────────────────────────────────────────────────────────────
+def cmd_run(a):
+    pipe = load_pipeline(a.pipeline)
+    steps = pipe.get("steps", [])
+    if not steps:
+        print("pipeline sin steps", file=sys.stderr); return 1
+    input_text = a.input if a.input is not None else sys.stdin.read()
+    ctx = {"input": input_text, "prev": input_text}
+    for i, step in enumerate(steps, 1):
+        name = step.get("name") or f"step_{i}"
+        model = step["model"]
+        prompt = render(step["prompt"], ctx)
+        think = step.get("think", False)
+        opts = step.get("options")
+        if a.verbose:
+            sys.stderr.write(f"\n── [{i}/{len(steps)}] {name} ({model}) ──\n")
+            sys.stderr.write(prompt + "\n")
+        t0 = time.time()
+        out = ollama_generate(model, prompt, think=think, options=opts)
+        out = strip_think(out)
+        if a.verbose:
+            sys.stderr.write(f"  ↳ {time.time()-t0:.1f}s, {len(out)} chars\n")
+        ctx[name] = ctx["prev"] = out
+    final_key = a.emit or (steps[-1].get("name") or f"step_{len(steps)}")
+    sys.stdout.write(ctx.get(final_key, ctx["prev"]))
+    if not ctx.get(final_key, "").endswith("\n"):
+        sys.stdout.write("\n")
+
+
+def cmd_show(a):
+    pipe = load_pipeline(a.pipeline)
+    steps = pipe.get("steps", [])
+    print(f"pipeline: {a.pipeline} ({len(steps)} steps)")
+    for i, s in enumerate(steps, 1):
+        name = s.get("name") or f"step_{i}"
+        print(f"  [{i}] {name:<14} model={s['model']}  "
+              f"prompt={s['prompt'][:60]!r}…")
+
+
+def cmd_example(a):
+    print(json.dumps({
+        "steps": [
+            {"name": "extract", "model": "qwen3:30b",
+             "prompt": "Extrae los hechos clave de: {{input}}"},
+            {"name": "summarize", "model": "llama3.3:70b",
+             "prompt": "Resume estos hechos en 3 frases: {{prev}}"},
+        ]
+    }, indent=2, ensure_ascii=False))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ollapipe", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="execute a pipeline")
+    r.add_argument("pipeline")
+    r.add_argument("--input", default=None, help="input text (else read stdin)")
+    r.add_argument("--emit", default=None, help="output the value of this step name (default: last)")
+    r.add_argument("-v", "--verbose", action="store_true")
+    r.set_defaults(f=cmd_run)
+    s = sub.add_parser("show", help="display the pipeline structure")
+    s.add_argument("pipeline"); s.set_defaults(f=cmd_show)
+    e = sub.add_parser("example", help="print an example pipeline (JSON)")
+    e.set_defaults(f=cmd_example)
+    args = p.parse_args(argv)
+    return args.f(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
